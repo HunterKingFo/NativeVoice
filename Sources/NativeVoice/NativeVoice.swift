@@ -97,8 +97,11 @@ private final class VoiceController: ObservableObject {
     private var audioURL: URL?
     private let hotKey = GlobalHotKey()
     private var pasteTarget: PasteTarget?
+    private var pasteCaptureProblem: String?
+    private var pasteRequested = false
     @Published var shortcutStatus = "尚未註冊"
     @Published var accessibilityGranted = false
+    @Published var inputMonitoringGranted = CGPreflightListenEventAccess()
     @Published var microphoneStatus = AVCaptureDevice.authorizationStatus(for: .audio)
     @Published var confirmPromptReset = false
     @Published private(set) var canRestoreText = false
@@ -112,12 +115,18 @@ private final class VoiceController: ObservableObject {
         let result = hotKey.register(choice) { [weak self] in
             Task { @MainActor in await self?.globalToggle() }
         }
-        shortcutStatus = result == 0 ? "\(choice.rawValue) 已註冊" : "快捷鍵註冊失敗（\(result)），請改用其他組合"
+        if choice == .rightOption {
+            inputMonitoringGranted = CGPreflightListenEventAccess()
+            shortcutStatus = result == 0 ? "右 Option 已啟用" : "右 Option 啟用失敗：請檢查輸入監控權限，或改用組合鍵"
+        } else {
+            shortcutStatus = result == 0 ? "\(choice.rawValue) 已註冊" : "快捷鍵註冊失敗（\(result)），請改用其他組合"
+        }
     }
 
     func refreshAccessibility() {
         accessibilityGranted = AXIsProcessTrusted()
         microphoneStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        inputMonitoringGranted = CGPreflightListenEventAccess()
     }
     func requestMicrophone() async {
         guard phase == .idle else { return }
@@ -126,12 +135,18 @@ private final class VoiceController: ObservableObject {
         status = granted ? "麥克風已授權" : "麥克風未授權，請至系統設定開啟"
     }
     func requestAccessibility() { PasteTarget.requestAccess(); refreshAccessibility() }
+    func requestInputMonitoring() {
+        _ = CGRequestListenEventAccess()
+        refreshAccessibility()
+        configureHotKey(force: true)
+    }
 
     private func globalToggle() async {
         let defaults = UserDefaults.standard
         if phase == .idle {
-            let target = (defaults.object(forKey: "autoPaste") as? Bool ?? true) ? PasteTarget.capture() : nil
-            await start(target: target)
+            let shouldPaste = defaults.object(forKey: "autoPaste") as? Bool ?? true
+            let capture = shouldPaste ? PasteTarget.capture() : nil
+            await start(target: capture?.target, pasteProblem: capture?.problem, pasteRequested: shouldPaste)
         } else if phase == .recording {
             await stop(locale: defaults.string(forKey: "locale") ?? "zh-TW",
                        enabled: defaults.object(forKey: "llmEnabled") as? Bool ?? true,
@@ -142,9 +157,12 @@ private final class VoiceController: ObservableObject {
         }
     }
 
-    func start(target: PasteTarget? = nil) async {
+    func start(target: PasteTarget? = nil, pasteProblem: String? = nil, pasteRequested: Bool = false) async {
         guard phase == .idle else { return }
         pasteTarget = target
+        pasteCaptureProblem = pasteProblem
+        self.pasteRequested = pasteRequested
+        refreshAccessibility()
         phase = .starting
         status = "確認麥克風權限…"
         do {
@@ -162,7 +180,7 @@ private final class VoiceController: ObservableObject {
         } catch {
             recorder?.stop(); recorder = nil
             if let audioURL { try? FileManager.default.removeItem(at: audioURL) }
-            audioURL = nil; pasteTarget = nil
+            audioURL = nil; pasteTarget = nil; pasteCaptureProblem = nil; self.pasteRequested = false
             status = error.localizedDescription; phase = .idle
         }
     }
@@ -171,7 +189,7 @@ private final class VoiceController: ObservableObject {
         guard phase == .recording, let url = audioURL else { return }
         phase = .processing
         recorder?.stop(); recorder = nil; audioURL = nil
-        defer { try? FileManager.default.removeItem(at: url); pasteTarget = nil; phase = .idle }
+        defer { try? FileManager.default.removeItem(at: url); pasteTarget = nil; pasteCaptureProblem = nil; pasteRequested = false; phase = .idle; refreshAccessibility() }
         status = "語音辨識中（首次可能下載語音模型）…"
         let start = Date()
         do {
@@ -180,11 +198,15 @@ private final class VoiceController: ObservableObject {
             output = raw
             if enabled { await applyRefinement(prompt: prompt, vocabulary: vocabulary) }
             else { status = "語音辨識完成（LLM 關閉）" }
-            if autoPaste, let target = pasteTarget {
+            if autoPaste, pasteRequested {
                 if writeClipboard() {
                     let version = NSPasteboard.general.changeCount
-                    if target.pasteIfUnchanged(clipboardVersion: version) { status += "｜已送出貼上快捷鍵" }
-                    else { status += "｜無法安全自動貼上，已複製，可手動 ⌘V" }
+                    if let target = pasteTarget {
+                        if let problem = target.pasteIfUnchanged(clipboardVersion: version) { status += "｜未自動貼上：\(problem)；已複製，可手動 ⌘V" }
+                        else { status += "｜已送出貼上快捷鍵（請確認輸入框）" }
+                    } else {
+                        status += "｜未自動貼上：\(pasteCaptureProblem ?? "未取得原始輸入目標")；已複製，可手動 ⌘V"
+                    }
                 } else { status += "｜剪貼簿寫入失敗" }
             } else if autoCopy { copy() }
         } catch { status = error.localizedDescription }
@@ -249,31 +271,44 @@ private struct ContentView: View {
     @AppStorage("globalShortcut") private var shortcut = ShortcutChoice.controlShiftSpace.rawValue
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("selectedPage") private var page = 0
+    @AppStorage("rightOptionMigrationComplete") private var rightOptionMigrationComplete = false
 
     var body: some View {
         VStack(spacing: 0) {
             header
             Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    if page == 0 { workspace } else { settings }
-                }
-                .padding(24)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            if page == 0 {
+                workspace.padding(24)
+            } else {
+                ScrollView { settings.padding(24).frame(maxWidth: .infinity, alignment: .leading) }
             }
         }
+        .background(Color(nsColor: .windowBackgroundColor))
         .frame(minWidth: 760, minHeight: 620)
-            .onAppear { voice.configureHotKey(); voice.refreshAccessibility() }
+            .onAppear {
+                if !rightOptionMigrationComplete {
+                    shortcut = ShortcutChoice.rightOption.rawValue
+                    rightOptionMigrationComplete = true
+                }
+                voice.configureHotKey(force: true); voice.refreshAccessibility()
+            }
             .onChange(of: shortcut) { _, _ in voice.configureHotKey(force: true) }
-            .onChange(of: scenePhase) { _, phase in if phase == .active { voice.refreshAccessibility() } }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active {
+                    voice.refreshAccessibility()
+                    if shortcut == ShortcutChoice.rightOption.rawValue { voice.configureHotKey(force: true) }
+                }
+            }
     }
 
     private var header: some View {
         HStack(spacing: 12) {
-            Image(systemName: "waveform.circle.fill")
-                .font(.system(size: 32)).foregroundStyle(.tint)
+            Image(systemName: "waveform")
+                .font(.system(size: 18, weight: .semibold)).foregroundStyle(.white)
+                .frame(width: 38, height: 38)
+                .background(Color.accentColor.gradient, in: RoundedRectangle(cornerRadius: 11))
             VStack(alignment: .leading, spacing: 2) {
-                Text("NativeVoice").font(.title2.bold())
+                Text("NativeVoice").font(.headline)
                 Text(voice.phase == .idle ? "語音輸入與文字整理" : voice.status)
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
@@ -286,20 +321,8 @@ private struct ContentView: View {
     }
 
     private var workspace: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(phaseTitle).font(.title3.bold())
-                        Text("在任何 App 的輸入框按快捷鍵，說完後再按一次。")
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Text(shortcut).font(.system(.callout, design: .monospaced).weight(.medium))
-                        .padding(.horizontal, 10).padding(.vertical, 6)
-                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
-                }
-                HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 16) {
                     Button {
                         Task {
                             if voice.phase == .recording { await voice.stop(locale: locale, enabled: enabled, prompt: prompt, vocabulary: vocabulary, autoCopy: autoCopy, autoPaste: autoPaste) }
@@ -309,27 +332,42 @@ private struct ContentView: View {
                         Label(voice.phase == .recording ? "停止並辨識" : "在此錄音", systemImage: voice.phase == .recording ? "stop.fill" : "mic.fill")
                     }.buttonStyle(.borderedProminent).controlSize(.large)
                         .disabled(voice.phase == .processing || voice.phase == .starting)
-                    if voice.phase == .processing || voice.phase == .starting { ProgressView().controlSize(.small) }
-                    Text(voice.status).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            if voice.phase == .processing || voice.phase == .starting { ProgressView().controlSize(.small) }
+                            Text(phaseTitle).font(.headline)
+                        }
+                        Text(voice.status).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    }
                     Spacer()
-                }
-                Text(voice.shortcutStatus).font(.caption).foregroundStyle(.secondary)
+                    VStack(alignment: .trailing, spacing: 4) {
+                        Text("全域快捷鍵").font(.caption2).foregroundStyle(.secondary)
+                        Text(shortcut).font(.system(.callout, design: .monospaced).weight(.medium))
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
+                    }
             }.cardStyle()
-
+            if voice.shortcutStatus.contains("失敗") {
+                Label(voice.shortcutStatus, systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            HStack(spacing: 0) {
+                editorCard(title: "原始辨識", subtitle: "輸入或編輯文字", icon: "text.alignleft", text: $voice.raw, isOutput: false)
+                Divider()
+                editorCard(title: "校正結果", subtitle: "檢查後再使用", icon: "sparkles", text: $voice.output, isOutput: true)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color(nsColor: .separatorColor).opacity(0.45)))
+            .disabled(voice.phase != .idle)
             HStack {
-                Button("重新校正", systemImage: "sparkles") { Task { await voice.refineAgain(prompt: prompt, vocabulary: vocabulary, autoCopy: autoCopy) } }
-                    .disabled(voice.phase != .idle || voice.raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                Button("複製結果", systemImage: "doc.on.doc") { voice.copy() }.disabled(voice.output.isEmpty || voice.phase != .idle)
                 Button("還原文字", systemImage: "arrow.uturn.backward") { voice.restoreText() }
                     .disabled(!voice.canRestoreText || voice.phase != .idle)
+                    .buttonStyle(.borderless)
                 Spacer()
                 if let value = voice.asrSeconds { Text("辨識 \(value, specifier: "%.2f") 秒") }
                 if let value = voice.llmSeconds { Text("校正 \(value, specifier: "%.2f") 秒") }
-            }.font(.callout)
-            HStack(alignment: .top, spacing: 16) {
-                editorCard(title: "原始辨識", subtitle: "可輸入文字測試校正", text: $voice.raw)
-                editorCard(title: "校正結果", subtitle: "可直接編輯或複製", text: $voice.output)
-            }.disabled(voice.phase != .idle)
+            }.font(.caption).foregroundStyle(.secondary)
         }
     }
 
@@ -342,15 +380,28 @@ private struct ContentView: View {
         }
     }
 
-    private func editorCard(title: String, subtitle: String, text: Binding<String>) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.headline)
-            Text(subtitle).font(.caption).foregroundStyle(.secondary)
-            TextEditor(text: text).font(.body).scrollContentBackground(.hidden)
-                .padding(8).frame(minHeight: 200)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator.opacity(0.5)))
-        }.cardStyle()
+    private func editorCard(title: String, subtitle: String, icon: String, text: Binding<String>, isOutput: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: icon).foregroundStyle(isOutput ? Color.accentColor : Color.secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.headline)
+                    Text(subtitle).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                if isOutput {
+                    Button("複製", systemImage: "doc.on.doc") { voice.copy() }
+                        .disabled(voice.output.isEmpty || voice.phase != .idle)
+                } else {
+                    Button("重新校正", systemImage: "sparkles") { Task { await voice.refineAgain(prompt: prompt, vocabulary: vocabulary, autoCopy: autoCopy) } }
+                        .disabled(voice.phase != .idle || voice.raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }.padding(.horizontal, 18).padding(.vertical, 14)
+            Divider()
+            TextEditor(text: text).font(.system(size: 15)).lineSpacing(5).scrollContentBackground(.hidden)
+                .padding(14).frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityLabel(title)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var settings: some View {
@@ -364,6 +415,13 @@ private struct ContentView: View {
                     ForEach(ShortcutChoice.allCases) { choice in Text(choice.rawValue).tag(choice.rawValue) }
                 }.frame(maxWidth: 300)
                 Text(voice.shortcutStatus).font(.caption).foregroundStyle(.secondary)
+                if shortcut == ShortcutChoice.rightOption.rawValue {
+                    Text("單獨按下並放開右 Option 切換錄音；搭配其他按鍵時不觸發。需要輸入監控權限，程式不記錄鍵入的文字。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if !voice.inputMonitoringGranted {
+                        Button("授權輸入監控") { voice.requestInputMonitoring() }
+                    }
+                }
                 Toggle("啟用 Apple Intelligence 校正", isOn: $enabled)
                 Text(SystemLanguageModel.default.isAvailable ? "Apple Intelligence 可用" : "Apple Intelligence 目前不可用")
                     .font(.caption).foregroundStyle(.secondary)
@@ -388,6 +446,7 @@ private struct ContentView: View {
                         }
                     }
                     Button(voice.accessibilityGranted ? "輔助使用已授權" : "授權輔助使用") { voice.requestAccessibility() }
+                    Button("重新檢查權限") { voice.refreshAccessibility() }
                 }
             }.cardStyle()
             VStack(alignment: .leading, spacing: 10) {
@@ -463,6 +522,16 @@ private struct VoiceMenu: View {
 struct NativeVoiceApp: App {
     @NSApplicationDelegateAdaptor(VoiceAppDelegate.self) private var delegate
     @StateObject private var voice = VoiceController()
+    init() {
+        let defaults = UserDefaults.standard
+        if !defaults.bool(forKey: "legacySettingsImported"),
+           let old = defaults.persistentDomain(forName: "local.nativevoice.pastefix") ?? defaults.persistentDomain(forName: "local.nativevoice.app") {
+            for key in ["llmPrompt", "vocabulary", "locale", "llmEnabled", "autoCopy", "autoPaste", "globalShortcut", "rightOptionMigrationComplete"] {
+                if defaults.object(forKey: key) == nil, let value = old[key] { defaults.set(value, forKey: key) }
+            }
+            defaults.set(true, forKey: "legacySettingsImported")
+        }
+    }
     var body: some Scene {
         Window("NativeVoice", id: "main") { ContentView(voice: voice) }
         MenuBarExtra {
